@@ -59,14 +59,15 @@ export interface Feat {
   y: number; // log10(mcap / tvl) for comps, NaN otherwise
 }
 
-export function mkFeat(p: ProtoLike, asOf: string): Feat {
+/** ageImpute = median ln(1 + days) of the dated comps, used only when a protocol has no listed_at. */
+export function mkFeat(p: ProtoLike, asOf: string, ageImpute = Math.log1p(UNKNOWN_AGE_DAYS)): Feat {
   const age = daysBetween(asOf, p.listed_at);
   const g = p.change_7d === null ? 0 : Math.min(100, Math.max(-50, p.change_7d)) / 100;
   return {
     slug: p.slug,
     size: Math.log10(Math.max(1, p.tvl_usd)) - 8,
     growth: g,
-    age: Math.log1p(Math.min(AGE_CAP_DAYS, age ?? UNKNOWN_AGE_DAYS)) - 6,
+    age: (age === null ? ageImpute : Math.log1p(Math.min(AGE_CAP_DAYS, age))) - 6,
     chains: Math.log(Math.max(1, p.chains.length)),
     placebo: (p.name.length - 12) / 10,
     cat: p.category ?? '(none)',
@@ -161,8 +162,7 @@ export function crossValidate(comps: Feat[], terms: VTerm[], folds: number[]): C
   const dated = all.filter((i) => comps[i]!.listed_at !== null).sort((a, b) => (comps[a]!.listed_at! < comps[b]!.listed_at! ? -1 : comps[a]!.listed_at! > comps[b]!.listed_at! ? 1 : a - b));
   const cut = Math.floor(dated.length * 0.7);
   const test = dated.slice(cut);
-  const testSet = new Set(test);
-  const wf = holdout(comps, terms, all.filter((i) => !testSet.has(i)), test);
+  const wf = holdout(comps, terms, dated.slice(0, cut), test);
   const med = (errs: number[]): number => 10 ** median(errs.map(Math.abs));
   return { f1: rmse(e1), f2: rmse(e2), loo: rmse(loo), loo_miss: med(loo), wf: rmse(wf), wf_miss: med(wf), loo_pred: loo.map((e, i) => comps[i]!.y + e) };
 }
@@ -170,7 +170,7 @@ export function crossValidate(comps: Feat[], terms: VTerm[], folds: number[]): C
 export interface TermRow {
   id: string;
   label: string;
-  status: 'baseline' | 'kept' | 'not kept' | 'rejected';
+  status: 'baseline' | 'kept' | 'not kept' | 'rejected' | 'excluded';
   cv: CvResult;
   d_f1: number;
   d_f2: number;
@@ -234,65 +234,91 @@ export function bootstrap(comps: Feat[], terms: VTerm[], rows: Feat[], B: number
 
 export interface Coverage {
   band: string;
+  basis: 'leave-one-out' | 'walk-forward';
   stated: number;
   measured: number;
   n: number;
 }
 
-/** Leave-one-out coverage of the predictive bands on the priced comps (the refit never sees the comp it is scored on). */
-export function bandCoverage(comps: Feat[], terms: VTerm[], B: number, seed: number): Coverage[] {
-  const rnd = mulberry32(seed);
-  const hit50 = [0, 0];
-  const hit80 = [0, 0];
-  let inside50 = 0;
-  let inside80 = 0;
-  void hit50;
-  void hit80;
-  for (let i = 0; i < comps.length; i++) {
-    const train = comps.filter((_, j) => j !== i);
+/** Share of held-out comps whose log10 multiple falls inside the predictive band from B bootstrap refits of the training comps. */
+function bandHits(train: Feat[], test: Feat[], terms: VTerm[], B: number, rnd: () => number): { in50: number; in80: number } {
+  let in50 = 0;
+  let in80 = 0;
+  for (const t of test) {
     const draws: number[] = [];
     for (let b = 0; b < B; b++) {
       const sample: Feat[] = [];
       for (let k = 0; k < train.length; k++) sample.push(train[Math.floor(rnd() * train.length)]!);
       const fit = fitValue(sample, terms);
-      draws.push(clampLog(predictValue(fit, comps[i]!).log10 + fit.resid[Math.floor(rnd() * fit.resid.length)]!));
+      draws.push(clampLog(predictValue(fit, t).log10 + fit.resid[Math.floor(rnd() * fit.resid.length)]!));
     }
-    const y = comps[i]!.y;
-    if (y >= quantile(draws, 0.25) && y <= quantile(draws, 0.75)) inside50++;
-    if (y >= quantile(draws, 0.1) && y <= quantile(draws, 0.9)) inside80++;
+    if (t.y >= quantile(draws, 0.25) && t.y <= quantile(draws, 0.75)) in50++;
+    if (t.y >= quantile(draws, 0.1) && t.y <= quantile(draws, 0.9)) in80++;
+  }
+  return { in50, in80 };
+}
+
+/** Coverage of the stated bands on held-out comps: leave-one-out (every comp scored by a refit that never saw it) and walk-forward (fit on the oldest 70% by listed_at, score the newest 30%). */
+export function bandCoverage(comps: Feat[], terms: VTerm[], B: number, seed: number): Coverage[] {
+  const rnd = mulberry32(seed);
+  let in50 = 0;
+  let in80 = 0;
+  for (let i = 0; i < comps.length; i++) {
+    const h = bandHits(comps.filter((_, j) => j !== i), [comps[i]!], terms, B, rnd);
+    in50 += h.in50;
+    in80 += h.in80;
   }
   const n = comps.length;
+  const dated = comps.filter((c) => c.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1));
+  const cut = Math.floor(dated.length * 0.7);
+  const w = bandHits(dated.slice(0, cut), dated.slice(cut), terms, B, rnd);
+  const m = dated.length - cut;
   return [
-    { band: 'P25-P75', stated: 0.5, measured: inside50 / n, n },
-    { band: 'P10-P90', stated: 0.8, measured: inside80 / n, n },
+    { band: 'P25-P75', basis: 'leave-one-out', stated: 0.5, measured: in50 / n, n },
+    { band: 'P10-P90', basis: 'leave-one-out', stated: 0.8, measured: in80 / n, n },
+    { band: 'P25-P75', basis: 'walk-forward', stated: 0.5, measured: w.in50 / m, n: m },
+    { band: 'P10-P90', basis: 'walk-forward', stated: 0.8, measured: w.in80 / m, n: m },
   ];
 }
 
 // ---------------------------------------------------------------------------------------------
-// Token odds: logistic regression for "records a token" on all protocols
+// Token odds: ridge logistic regression for "records a token" on the peer training set
 // ---------------------------------------------------------------------------------------------
 
-export type OTerm = 'age' | 'tvl' | 'growth' | 'category' | 'chains' | 'placebo';
-export const ODDS_TERM_ORDER: OTerm[] = ['age', 'tvl', 'growth', 'category', 'chains', 'placebo'];
+export type OTerm = 'age' | 'tvl' | 'growth' | 'category' | 'chains' | 'family' | 'placebo';
+export const ODDS_TERM_ORDER: OTerm[] = ['age', 'tvl', 'growth', 'category', 'chains', 'family', 'placebo'];
 export const ODDS_TERM_LABEL: Record<OTerm, string> = {
-  age: 'No-token age (log days, unknown flagged)',
+  age: 'No-token age (log days since listed)',
   tvl: 'Log TVL',
   growth: '7-day TVL growth',
   category: 'Category (shrunk leave-one-out rate)',
   chains: 'Chain count (log)',
+  family: 'Off-list proxy: name family has a token',
   placebo: 'Placebo: name length',
+};
+/** Terms that are tested and reported but never enter the final model, with the reason printed on the page. */
+export const ODDS_EXCLUDED: Partial<Record<OTerm, string>> = {
+  family: 'reads other listings\' token records for the same name family: it correlates with the label itself on the peer set (leaks it), and on pre-token board rows it points the wrong way; excluded on principle',
 };
 export const ODDS_RIDGE = 1;
 export const ODDS_TE_M = 5;
+export const FAMILY_MIN_CHARS = 4;
+
+/** Name family key: first alphanumeric word of the name, lower case; null when shorter than FAMILY_MIN_CHARS. */
+export function familyKey(name: string): string | null {
+  const w = (name.toLowerCase().match(/[a-z0-9]+/) ?? [''])[0]!;
+  return w.length >= FAMILY_MIN_CHARS ? w : null;
+}
 
 export interface OFeat {
   slug: string;
-  age: number; // ln(1 + days), NaN when unknown
+  age: number; // ln(1 + days since listed_at); NaN only for board rows with no listed_at (they get the peer median)
   tvl: number; // log10 tvl
   growth: number; // clamp(change_7d, -50, 100) / 100, 0 when unreported
   cat: string;
   chains: number;
   placebo: number;
+  fam: string | null;
   listed_at: string | null;
   y: number; // 1 when a token is recorded
 }
@@ -307,6 +333,7 @@ export function mkOFeat(p: ProtoLike & { gecko_id: string | null; symbol: string
     cat: p.category ?? '(none)',
     chains: Math.log(Math.max(1, p.chains.length)),
     placebo: p.name.length,
+    fam: familyKey(p.name),
     listed_at: p.listed_at,
     y: p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0,
   };
@@ -316,7 +343,7 @@ export interface ODesign {
   Xtr: number[][];
   Xte: number[][];
   names: string[];
-  means: number[]; // per continuous column (aligned with `cont`)
+  means: number[];
   sds: number[];
   cont: string[];
   age_impute: number;
@@ -328,13 +355,14 @@ const logitOf = (p: number): number => Math.log(p / (1 - p));
 
 export function oddsDesign(train: OFeat[], test: OFeat[], terms: OTerm[]): ODesign {
   const p0 = train.reduce((a, f) => a + f.y, 0) / train.length;
-  const ageVals = train.filter((f) => !Number.isNaN(f.age)).map((f) => f.age);
-  const ageImpute = ageVals.length > 0 ? median(ageVals) : 0;
+  const ageImpute = median(train.filter((f) => !Number.isNaN(f.age)).map((f) => f.age));
   const te = new Map<string, { n: number; pos: number }>();
+  const fam = new Map<string, number>(); // family key -> tokens recorded among training protocols of that family
   for (const f of train) {
     const c = te.get(f.cat) ?? te.set(f.cat, { n: 0, pos: 0 }).get(f.cat)!;
     c.n++;
     c.pos += f.y;
+    if (f.fam !== null) fam.set(f.fam, (fam.get(f.fam) ?? 0) + f.y);
   }
   const enc = (cat: string, self: number | null): number => {
     const c = te.get(cat) ?? { n: 0, pos: 0 };
@@ -342,20 +370,19 @@ export function oddsDesign(train: OFeat[], test: OFeat[], terms: OTerm[]): ODesi
     const pos = c.pos - (self === null ? 0 : self);
     return logitOf((pos + ODDS_TE_M * p0) / (n + ODDS_TE_M));
   };
+  const famFlag = (f: OFeat, self: number | null): number => (f.fam !== null && (fam.get(f.fam) ?? 0) - (self ?? 0) > 0 ? 1 : 0);
   type Col = { name: string; tr: number[]; te: number[]; std: boolean };
   const cols: Col[] = [];
-  const num = (name: string, fn: (f: OFeat) => number, std = true): void => {
-    cols.push({ name, tr: train.map(fn), te: test.map(fn), std });
+  const num = (name: string, fn: (f: OFeat) => number): void => {
+    cols.push({ name, tr: train.map(fn), te: test.map(fn), std: true });
   };
-  if (terms.includes('age')) {
-    num('age_ln_days', (f) => (Number.isNaN(f.age) ? ageImpute : f.age));
-    num('age_unknown', (f) => (Number.isNaN(f.age) ? 1 : 0), false);
-  }
+  if (terms.includes('age')) num('age_ln_days', (f) => (Number.isNaN(f.age) ? ageImpute : f.age));
   if (terms.includes('tvl')) num('log10_tvl', (f) => f.tvl);
   if (terms.includes('growth')) num('growth_7d', (f) => f.growth);
   if (terms.includes('chains')) num('ln_chains', (f) => f.chains);
   if (terms.includes('placebo')) num('name_length', (f) => f.placebo);
   if (terms.includes('category')) cols.push({ name: 'category_rate_logit', tr: train.map((f) => enc(f.cat, f.y)), te: test.map((f) => enc(f.cat, null)), std: true });
+  if (terms.includes('family')) cols.push({ name: 'family_has_token', tr: train.map((f) => famFlag(f, f.y)), te: test.map((f) => famFlag(f, null)), std: false });
   const means: number[] = [];
   const sds: number[] = [];
   const cont: string[] = [];
@@ -393,6 +420,9 @@ function oddsHoldout(all: OFeat[], terms: OTerm[], trainIdx: number[], testIdx: 
 export interface OddsCv {
   b1: number;
   b2: number;
+  auc1: number;
+  auc2: number;
+  auc_oof: number;
   wf_brier: number;
   wf_auc: number;
 }
@@ -402,13 +432,13 @@ export function oddsCv(all: OFeat[], terms: OTerm[], folds: number[], wfSplit: {
   const a = oddsHoldout(all, terms, idx.filter((i) => folds[i] === 1), idx.filter((i) => folds[i] === 0));
   const b = oddsHoldout(all, terms, idx.filter((i) => folds[i] === 0), idx.filter((i) => folds[i] === 1));
   const w = oddsHoldout(all, terms, wfSplit.train, wfSplit.test);
-  return { b1: brier(a.p, a.y), b2: brier(b.p, b.y), wf_brier: brier(w.p, w.y), wf_auc: auc(w.p, w.y) };
+  return { b1: brier(a.p, a.y), b2: brier(b.p, b.y), auc1: auc(a.p, a.y), auc2: auc(b.p, b.y), auc_oof: auc([...a.p, ...b.p], [...a.y, ...b.y]), wf_brier: brier(w.p, w.y), wf_auc: auc(w.p, w.y) };
 }
 
 export interface OddsTermRow {
   id: string;
   label: string;
-  status: 'baseline' | 'kept' | 'not kept' | 'rejected';
+  status: 'baseline' | 'kept' | 'not kept' | 'rejected' | 'excluded';
   cv: OddsCv;
 }
 
@@ -416,21 +446,25 @@ export interface OddsFit {
   terms: OTerm[];
   beta: number[];
   design: ODesign;
-  prob: number[]; // fitted probability for every protocol, using the leave-one-out category rate for its own row
+  prob: number[]; // fitted probability for each training protocol, using the leave-one-out category and family encodings for its own row
+  prob_extra: number[]; // probability for the extra rows (board rows outside the training set), full-sample encodings
 }
 
-export function fitOdds(all: OFeat[], terms: OTerm[]): OddsFit {
-  const d = oddsDesign(all, [], terms);
-  const beta = logit(d.Xtr, all.map((f) => f.y), ODDS_RIDGE);
-  return { terms, beta, design: d, prob: d.Xtr.map((x) => sigmoid(x.reduce((a, v, k) => a + v * beta[k]!, 0))) };
+export function fitOdds(train: OFeat[], terms: OTerm[], extra: OFeat[] = []): OddsFit {
+  const d = oddsDesign(train, extra, terms);
+  const beta = logit(d.Xtr, train.map((f) => f.y), ODDS_RIDGE);
+  const pr = (X: number[][]): number[] => X.map((x) => sigmoid(x.reduce((a, v, k) => a + v * beta[k]!, 0)));
+  return { terms, beta, design: d, prob: pr(d.Xtr), prob_extra: pr(d.Xte) };
 }
 
 export interface OddsValidation {
   rows: OddsTermRow[];
   kept: OTerm[];
   placebo_rejected: boolean;
+  n: number;
   base_rate: number;
   base_brier_wf: number;
+  base_brier_folds: [number, number];
   final: OddsCv;
   wf_train: number;
   wf_test: number;
@@ -444,9 +478,7 @@ export function validateOdds(all: OFeat[]): OddsValidation {
   const idx = all.map((_, i) => i);
   const dated = idx.filter((i) => all[i]!.listed_at !== null).sort((a, b) => (all[a]!.listed_at! < all[b]!.listed_at! ? -1 : all[a]!.listed_at! > all[b]!.listed_at! ? 1 : a - b));
   const cut = Math.floor(dated.length * 0.7);
-  const test = dated.slice(cut);
-  const ts = new Set(test);
-  const split = { train: idx.filter((i) => !ts.has(i)), test };
+  const split = { train: dated.slice(0, cut), test: dated.slice(cut) };
   const base = oddsCv(all, [], folds, split);
   const rows: OddsTermRow[] = [{ id: 'base', label: 'Base rate only (baseline)', status: 'baseline', cv: base }];
   let kept: OTerm[] = [];
@@ -454,8 +486,9 @@ export function validateOdds(all: OFeat[]): OddsValidation {
   for (const t of ODDS_TERM_ORDER) {
     const cv = oddsCv(all, [...kept, t], folds, split);
     const ok = cv.b1 < cur.b1 && cv.b2 < cur.b2;
-    rows.push({ id: t, label: ODDS_TERM_LABEL[t], status: ok ? 'kept' : t === 'placebo' ? 'rejected' : 'not kept', cv });
-    if (ok) {
+    const excluded = ODDS_EXCLUDED[t] !== undefined;
+    rows.push({ id: t, label: ODDS_TERM_LABEL[t], status: excluded ? 'excluded' : ok ? 'kept' : t === 'placebo' ? 'rejected' : 'not kept', cv });
+    if (ok && !excluded) {
       kept = [...kept, t];
       cur = cv;
     }
@@ -465,10 +498,12 @@ export function validateOdds(all: OFeat[]): OddsValidation {
     rows,
     kept,
     placebo_rejected: !kept.includes('placebo'),
+    n: all.length,
     base_rate: all.reduce((a, f) => a + f.y, 0) / all.length,
-    base_brier_wf: brier(test.map(() => trainRate), test.map((i) => all[i]!.y)),
+    base_brier_wf: brier(split.test.map(() => trainRate), split.test.map((i) => all[i]!.y)),
+    base_brier_folds: [base.b1, base.b2],
     final: cur,
     wf_train: split.train.length,
-    wf_test: test.length,
+    wf_test: split.test.length,
   };
 }

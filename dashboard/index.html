@@ -8,17 +8,19 @@
 </head>
 <body>
 <header class="top">
-  <svg class="scope" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
+  <svg class="scope" viewBox="0 0 32 32" width="34" height="34" aria-hidden="true">
     <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="9"/><circle cx="16" cy="16" r="4"/>
     <path d="M16 2V30M2 16H30" class="xh"/><path d="M16 16L16 2" class="sweep"/>
     <circle cx="22" cy="9" r="1.6" class="blip"/><circle cx="10" cy="21" r="1.2" class="blip"/>
   </svg>
-  <div><h1>TOKEN RADAR</h1><p id="prov"></p></div>
+  <div><h1>Token Radar</h1><p class="lead">Which DeFi protocols have no token yet, what one could be worth, and whether farming it pays. Every number below is computed from the snapshot.</p><p id="prov"></p></div>
 </header>
 <div id="evidence">
-  <section class="kpis" id="kpis" aria-label="Evidence strip"></section>
+  <section class="kpis" id="kpis" aria-label="Evidence cards"></section>
   <p class="formula" id="formula"></p>
-  <section class="panels"><div class="pn" id="acct"></div><div class="pn" id="integ"></div></section>
+  <section class="acct" id="acct" aria-label="Accounting"></section>
+  <section class="integ" id="integ" aria-label="Integrity strip"></section>
+  <section class="evp" id="evp" aria-label="Validation panels"></section>
 </div>
 <nav class="bar" id="bar" aria-label="Views and filters"></nav>
 <main id="app"></main>
