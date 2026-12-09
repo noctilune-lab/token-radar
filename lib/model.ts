@@ -17,8 +17,9 @@
 import { median, quantile } from './fit.ts';
 import {
   AGE_CAP_DAYS, FAMILY_MIN_CHARS, ODDS_EXCLUDED, ODDS_TERM_LABEL, SEEDS, SHRINK_K, daysBetween, VALUE_TERM_LABEL, bandCoverage, bootstrap, coefficients, fitOdds, fitValue, mkFeat, mkOFeat,
-  predictValue, validateOdds, validateValue,
+  predictValue, valueFolds, validateOdds, validateValue,
 } from './valuefit.ts';
+import { validateCandidates } from './vcand.ts';
 import type { Coverage, Feat, OddsFit, OddsValidation, ValueValidation, VFit } from './valuefit.ts';
 
 export interface SnapshotProtocol {
@@ -49,7 +50,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'peer-odds-5b';
+export const MODEL_VERSION = 'v4-6';
 export const BOOTSTRAP_B = 200;
 export const COVERAGE_B = 200;
 
@@ -140,6 +141,25 @@ export function economics(implied: number, tvl: number, gasTx: number, odds: num
   const nph = net / hours;
   const verdict: Verdict = net >= ECON.farm_net && nph >= ECON.farm_nph ? 'Farm now' : net >= ECON.marginal_net ? 'Marginal' : 'Skip';
   return { capital_usd: capital, gas_tx_usd: gasTx, wallets, take_points_usd: points, take_cap_usd: capTake, take_usd: take, floor_take_usd: floor, floor_net_usd: floor - cost, cost_usd: cost, net_usd: net, hours, nph, verdict };
+}
+
+export interface Flips {
+  drop_net25_pct: number | null; // drop share (%) at which net = the Farm-now net bar ($25)
+  drop_net0_pct: number | null; // drop share (%) at which net = $0 (break-even)
+  drop_farm_pct: number | null; // drop share (%) that clears BOTH Farm-now bars (net >= $25 and net / hour >= $25 / h)
+  cap_nph25_usd: number | null; // capital ($) at which net / hour crosses the Farm-now bar; null when it is below the bar even at $0 capital
+}
+
+/**
+ * What flips the verdict, derived only from economics() output. The take is linear in the drop share and the cost does not depend on it, so the drop share
+ * that gives net = X is drop x (X + cost) / take. Cost is carry (linear in capital) plus gas, so the capital that gives net / hour = $25 is
+ * (take - gas cost - 25 x hours) / (weekly carry x weeks).
+ */
+export function flips(e: RowEcon, drop = ECON.drop_share, weeks = ECON.horizon_weeks): Flips {
+  const at = (x: number): number | null => (e.take_usd > 0 ? Math.round(1e5 * drop * (x + e.cost_usd) / e.take_usd) / 1e3 : null);
+  const gasCost = e.cost_usd - e.capital_usd * ECON.carry_weekly * weeks;
+  const c = (e.take_usd - gasCost - ECON.farm_nph * e.hours) / (ECON.carry_weekly * weeks);
+  return { drop_net25_pct: at(ECON.farm_net), drop_net0_pct: at(ECON.marginal_net), drop_farm_pct: at(Math.max(ECON.farm_net, ECON.farm_nph * e.hours)), cap_nph25_usd: c > 0 ? Math.round(c) : null };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -373,6 +393,13 @@ export function farmPlan(p: SnapshotProtocol, age: number | null, econ: RowEcon)
   return steps.slice(0, 12);
 }
 
+/** The first concrete action of the plan (the category step that follows the verdict recap and wallet setup), one line for the Farm-first shortlist. */
+export function firstAction(p: SnapshotProtocol, econ: RowEcon): string {
+  const chain = p.chains[0] ?? 'its main chain';
+  const t = coreSteps(familyOf(p.category), p, chain, econ.capital_usd, gasUsd(chain), null)[0]!.text;
+  return t.length > 170 ? `${t.slice(0, 167)}...` : t;
+}
+
 export function stepText(s: FarmStep): string {
   let t = `${s.text} Cost: ${s.cost}. Time: ${s.time}.`;
   if (t.length > 600) t = `${t.slice(0, 596)}...`;
@@ -417,7 +444,8 @@ export interface BoardRow {
     age_factor: number;
     odds_inputs: { age_days: number | null; age_imputed: boolean; log10_tvl: number; category_rate: number; chains: number; logit: number };
   };
-  econ: { capital_usd: number; gas_tx_usd: number; wallets: number; take_usd: number; floor_take_usd: number; floor_net_usd: number; cost_usd: number; net_usd: number; hours: number; net_per_hour: number; verdict: Verdict };
+  econ: { capital_usd: number; gas_tx_usd: number; wallets: number; take_usd: number; floor_take_usd: number; floor_net_usd: number; cost_usd: number; net_usd: number; hours: number; net_per_hour: number; verdict: Verdict; flip: Flips };
+  first_action: string;
   farm_steps: string[];
 }
 
@@ -512,7 +540,7 @@ export function buildRadar(snapshot: Snapshot): Radar {
   const peerFeats = peerProtos.map((p) => mkOFeat(p, asOf));
   const extraFeats = extraProtos.map((p) => mkOFeat(p, asOf));
   const oddsVal = validateOdds(peerFeats);
-  const oddsFit: OddsFit = fitOdds(peerFeats, oddsVal.kept, extraFeats);
+  const oddsFit: OddsFit = fitOdds(peerFeats, oddsVal.kept, extraFeats, oddsVal.recency);
   const peerIdx = new Map(peerProtos.map((p, i) => [p.slug, i]));
   const extraIdx = new Map(extraProtos.map((p, i) => [p.slug, i]));
   const oddsOf = (slug: string): number => (peerIdx.has(slug) ? oddsFit.prob[peerIdx.get(slug)!]! : oddsFit.prob_extra[extraIdx.get(slug)!]!);
@@ -524,6 +552,7 @@ export function buildRadar(snapshot: Snapshot): Radar {
   const compAgeImpute = median(compAges);
   const comps: Feat[] = compProtos.map((p) => mkFeat(p, asOf, compAgeImpute));
   const valVal = validateValue(comps);
+  valVal.rows.push(...validateCandidates(comps, valueFolds(comps.length), valVal.final));
   const vfit = fitValue(comps, valVal.kept);
 
   interface Scored { p: SnapshotProtocol; f: Feat; pred: ReturnType<typeof predictValue>; mult: number; odds: number; implied: number; ifLaunch: number }
@@ -593,7 +622,8 @@ export function buildRadar(snapshot: Snapshot): Radar {
         age_factor: r4(aEff),
         odds_inputs: { age_days: ageKnown ? s.f.age_days : null, age_imputed: !ageKnown, log10_tvl: r4(Math.log10(Math.max(1, s.p.tvl_usd))), category_rate: r4(catRate), chains: s.p.chains.length, logit: r4(Math.log(s.odds / (1 - s.odds))) },
       },
-      econ: { capital_usd: eco.capital_usd, gas_tx_usd: eco.gas_tx_usd, wallets: Math.round(eco.wallets), take_usd: r2(eco.take_usd), floor_take_usd: r2(eco.floor_take_usd), floor_net_usd: r2(eco.floor_net_usd), cost_usd: r2(eco.cost_usd), net_usd: r2(eco.net_usd), hours: eco.hours, net_per_hour: r2(eco.nph), verdict: eco.verdict },
+      econ: { capital_usd: eco.capital_usd, gas_tx_usd: eco.gas_tx_usd, wallets: Math.round(eco.wallets), take_usd: r2(eco.take_usd), floor_take_usd: r2(eco.floor_take_usd), floor_net_usd: r2(eco.floor_net_usd), cost_usd: r2(eco.cost_usd), net_usd: r2(eco.net_usd), hours: eco.hours, net_per_hour: r2(eco.nph), verdict: eco.verdict, flip: flips(e) },
+      first_action: firstAction(s.p, e),
       farm_steps: farmPlan(s.p, s.f.age_days, e).map(stepText),
     };
     return row;
@@ -652,6 +682,13 @@ export function buildRadar(snapshot: Snapshot): Radar {
     below_watchlist_floor_rows: board.filter((r) => !watch.has(r.slug)).length,
   };
 
+  // Farm-first shortlist: the five Farm-now rows with the highest net per hour at the default assumptions (the page recomputes this list and compares)
+  const farmFirst = scored
+    .map((s, i) => ({ slug: s.p.slug, i, e: economics(s.implied, s.p.tvl_usd, gasUsd(s.p.chains[0] ?? 'its main chain'), s.odds, s.ifLaunch) }))
+    .filter((x) => x.e.verdict === 'Farm now')
+    .sort((a, b) => b.e.nph - a.e.nph || a.i - b.i)
+    .slice(0, 5)
+    .map((x) => x.slug);
   const verdicts = { 'Farm now': 0, Marginal: 0, Skip: 0 } as Record<Verdict, number>;
   for (const r of board) verdicts[r.econ.verdict]++;
 
@@ -697,6 +734,7 @@ export function buildRadar(snapshot: Snapshot): Radar {
       age_impute_days: Math.round(Math.expm1(oddsFit.design.age_impute)),
       base_rate: r4(oddsVal.base_rate),
       kept: oddsVal.kept,
+      recency: oddsVal.recency,
       placebo_rejected: oddsVal.placebo_rejected,
       ridge: 1,
       te_m: 5,
@@ -710,6 +748,7 @@ export function buildRadar(snapshot: Snapshot): Radar {
       base_logit_rate: r4(oddsFit.design.p0),
       terms: oddsVal.rows.map((r) => ({ id: r.id, label: r.label, status: r.status, b1: r4(r.cv.b1), b2: r4(r.cv.b2), auc_oof: r3(r.cv.auc_oof), wf_brier: r4(r.cv.wf_brier), wf_auc: r3(r.cv.wf_auc) })),
     },
+    farm_first: farmFirst,
     econ: { ...ECON, verdict_counts: verdicts, rule: 'eligible wallets W = max(500, TVL / 5000) (assumption: average eligible deposit $5,000); a wallet that completes the plan earns 5x the mean allocation (assumption: top-decile activity concentration); take = min(implied x drop share / W x 5, odds x if-it-launches x drop share x 1%); cost = capital x carry x weeks + gas x (setup tx + weekly tx x weeks); capital = largest tier within the capital cap; floor = implied x drop share x capital / TVL (strict pro-rata)' },
     accounting: {
       total: snapshot.protocols.length,

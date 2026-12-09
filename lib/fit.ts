@@ -112,8 +112,8 @@ export function huber(X: number[][], y: number[], iters = 30): { beta: number[];
 
 export const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.max(-35, Math.min(35, z))));
 
-/** Ridge logistic regression by Newton steps; column 0 is the unpenalised intercept. */
-export function logit(X: number[][], y: number[], ridge = 1, iters = 40): number[] {
+/** Ridge logistic regression by Newton steps; column 0 is the unpenalised intercept. Optional per-row sample weights sw (default 1). */
+export function logit(X: number[][], y: number[], ridge = 1, iters = 40, sw?: number[]): number[] {
   const p = X[0]!.length;
   let beta = new Array<number>(p).fill(0);
   for (let it = 0; it < iters; it++) {
@@ -122,9 +122,10 @@ export function logit(X: number[][], y: number[], ridge = 1, iters = 40): number
     for (let i = 0; i < X.length; i++) {
       const xi = X[i]!;
       const pr = sigmoid(xi.reduce((a, x, k) => a + x * beta[k]!, 0));
-      const wi = Math.max(pr * (1 - pr), 1e-9);
+      const sc = sw === undefined ? 1 : sw[i]!;
+      const wi = Math.max(pr * (1 - pr), 1e-9) * sc;
       for (let a = 0; a < p; a++) {
-        g[a] = g[a]! + xi[a]! * (y[i]! - pr);
+        g[a] = g[a]! + xi[a]! * (y[i]! - pr) * sc;
         for (let c = 0; c < p; c++) H[a]![c] = H[a]![c]! + wi * xi[a]! * xi[c]!;
       }
     }

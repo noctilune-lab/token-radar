@@ -37,15 +37,27 @@
     var floor = imp * drop * (capital / r.tvl_usd);
     return { capital: capital, wallets: wallets, pts: pts, capTake: capTake, take: take, floor: floor, floorNet: floor - cost, carry: carry, gas: gas, cost: cost, net: net, hours: hours, nph: nph, verdict: verdict, be: take > 0 ? drop * cost / take : Infinity };
   }
+  // what flips the verdict: same arithmetic as flips() in lib/model.ts, from the eco() output
+  function flips(e, drop, wk) {
+    var at = function (x) { return e.take > 0 ? Math.round(1e5 * drop * (x + e.cost) / e.take) / 1e3 : null; }, c = (e.take - e.gas - E.farm_nph * e.hours) / (E.carry_weekly * wk);
+    return { d25: at(E.farm_net), d0: at(E.marginal_net), dF: at(Math.max(E.farm_net, E.farm_nph * e.hours)), cap: c > 0 ? Math.round(c) : null };
+  }
+  function firstFive() {
+    return ROWS.map(function (r, i) { return { r: r, i: i, e: eco(r, E.drop_share, E.horizon_weeks, E.plan_cap) }; }).filter(function (x) { return x.e.verdict === 'Farm now'; })
+      .sort(function (a, b) { return b.e.nph - a.e.nph || a.i - b.i; }).slice(0, 5);
+  }
   var VORD = { 'Farm now': 0, Marginal: 1, Skip: 2 };
   function vcls(v) { return v === 'Farm now' ? 'f' : v === 'Marginal' ? 'm' : ''; }
 
   // ---------- header, KPI cards, formula, accounting, integrity, evidence panels ----------
-  var VT = VM.terms.filter(function (t) { return t.id !== 'global'; }), OT = OM.terms.filter(function (t) { return t.id !== 'base'; });
+  var VC = { cand_pool: 1, cand_knn: 1, cand_ridge: 1 }, OC = { recency: 1, era: 1, nogrowth: 1 };
+  var VT = VM.terms.filter(function (t) { return t.id !== 'global' && !VC[t.id]; }), OT = OM.terms.filter(function (t) { return t.id !== 'base' && !OC[t.id]; });
+  var VCT = VM.terms.filter(function (t) { return VC[t.id]; }), OCT = OM.terms.filter(function (t) { return OC[t.id]; });
+  var VCK = VCT.filter(function (t) { return t.status === 'kept'; }).length, OCK = OCT.filter(function (t) { return t.status === 'kept'; }).length;
   var VBASE = VM.terms[0], BC = M.bootstrap.coverage;
   function cov(b, basis) { return BC.filter(function (c) { return c.band === b && c.basis === basis; })[0]; }
   function renderHead() {
-    $('#prov').textContent = 'DefiLlama snapshot ' + M.as_of + ' · ' + C.protocols + ' protocols ≥ $' + (M.floor_usd / 1e7) + 'M TVL · model ' + M.model_version + ' · this page recomputes verdicts, the farm count and the integrity strip from data.js; main.ts computed the fits';
+    $('#prov').textContent = 'DefiLlama snapshot ' + M.as_of + ' · ' + C.protocols + ' protocols ≥ $' + (M.floor_usd / 1e6) + 'M TVL · model ' + M.model_version + ' · verdicts, the farm count, the shortlist and the integrity strip are recomputed in this page from data.js';
     var vk = VM.kept, ok = OM.kept, sig = [['TVL', vk.indexOf('size') >= 0, ok.indexOf('tvl') >= 0], ['7-day growth', vk.indexOf('growth') >= 0, ok.indexOf('growth') >= 0], ['no-token age', vk.indexOf('age') >= 0, ok.indexOf('age') >= 0]];
     var all = sig.every(function (x) { return x[1] || x[2]; });
     var txt = sig.map(function (x) { return x[0] + (x[1] && x[2] ? ' (multiple and odds)' : x[1] ? ' (multiple)' : x[2] ? ' (odds)' : ' (rejected, no effect)'); }).join(', ');
@@ -57,27 +69,32 @@
     ROWS.forEach(function (r) { vc[eco(r).verdict]++; });
     var k = function (a, b, c) { return '<div class="kpi"><small>' + a + '</small><b>' + b + '</b><span>' + c + '</span></div>'; };
     $('#kpis').innerHTML =
-      k('Out-of-sample miss', '×' + cv.loo_miss.toFixed(2), 'leave-one-out median miss, n ' + VM.n_comps + ' comps (flat ×' + VBASE.loo_miss.toFixed(2) + '). Walk-forward (n ' + w.n + '): ×' + cv.wf_miss.toFixed(2) + ' vs flat ×' + VBASE.wf_miss.toFixed(2) + '; RMSE ' + cv.wf.toFixed(2) + ' vs flat ' + VBASE.wf.toFixed(2)) +
+      k('Out-of-sample miss', '×' + cv.loo_miss.toFixed(2), 'leave-one-out median miss, n ' + VM.n_comps + ' (flat ×' + VBASE.loo_miss.toFixed(2) + '). Walk-forward, n ' + w.n + ': ×' + cv.wf_miss.toFixed(2) + ' vs flat ×' + VBASE.wf_miss.toFixed(2) + '; RMSE ' + cv.wf.toFixed(2) + ' vs ' + VBASE.wf.toFixed(2)) +
       k('Range honesty', p0(w.measured) + ' of ' + p0(w.stated), 'P10–P90 held on walk-forward comps (n ' + w.n + '); leave-one-out ' + p0(l.measured) + ' (n ' + l.n + ')') +
       k('Token odds', of.b1.toFixed(3) + '/' + of.b2.toFixed(3) + ' · ' + of.auc_oof.toFixed(2), '2-fold Brier (both folds) · pooled AUC. Walk-forward Brier ' + of.wf_brier.toFixed(3) + ' · AUC ' + of.wf_auc.toFixed(2) + '; base rate ' + p0(OM.base_rate)) +
-      k('Terms survived', VM.kept.length + '/' + VT.length + ' · ' + OM.kept.length + '/' + OT.length, 'value · odds kept on both 2-fold halves; odds: ' + (OT.length - OM.kept.length - 2) + ' not kept, 1 excluded (label leak), placebo rejected') +
+      k('Terms survived', VM.kept.length + '/' + VT.length + ' · ' + OM.kept.length + '/' + OT.length, 'value · odds kept on both 2-fold halves. Round-6 candidates passed: ' + VCK + '/' + VCT.length + ' value, ' + OCK + '/' + OCT.length + ' odds. Placebos rejected, family excluded') +
       k('Worth farming', vc['Farm now'] + ' of ' + ROWS.length, 'Farm now: net ≥ $' + E.farm_net + ' and ≥ $' + E.farm_nph + '/h · ' + vc.Marginal + ' marginal · ' + vc.Skip + ' skip') +
       k('Watchlist covered', M.watchlist.filter(function (s) { return ROWS.some(function (r) { return r.slug === s; }); }).length + '/' + C.watchlist, 'plus ' + C.below_watchlist_floor_rows + ' ranked rows below the list');
   }
   function renderAcct() {
     var t = A.total, w = function (n) { return (100 * n / t).toFixed(2) + '%'; }, lg = function (c, n, l) { return '<span><i style="background:' + c + '"></i><b>' + n + '</b> ' + l + '</span>'; };
-    var big = A.largest_aside.slice(0, 5).map(function (l) { return esc(l.name) + ' ' + usd(l.tvl_usd); }).join(' · ');
-    var rs = A.aside_reasons.slice(0, 3).map(function (x) { return '<b>' + x.n + '</b> ' + esc(x.reason); }).join(', ');
+    var big = A.largest_aside.slice(0, 3).map(function (l) { return esc(l.name) + ' ' + usd(l.tvl_usd); }).join(' · ');
     $('#acct').innerHTML = '<h2 class="t">Accounting · ' + t + ' protocols, every one placed</h2>' +
-      '<div><div class="sb"><i class="a" style="width:' + w(A.ranked) + '"></i><i class="b" style="width:' + w(A.live_comps) + '"></i><i class="c" style="width:' + w(A.aside) + '"></i></div>' +
-      '<div class="lg">' + lg('var(--hi)', A.ranked, 'ranked') + lg('#6fb89a', A.live_comps, 'live priced comps') + lg('#9aa59e', A.aside, 'set aside') + '<span>= <b>' + (A.ranked + A.live_comps + A.aside) + '</b></span></div></div>' +
-      '<div><p><b>Set aside, largest by TVL:</b> ' + big + '. Reasons: ' + rs + ' …</p><p><b>' + A.off_list_rows + '</b> ranked rows ≥ $' + (M.floor_usd / 1e6) + 'M are not on the watchlist (OFF-LIST badge). ' + esc(A.off_list_step_down.charAt(0).toUpperCase() + A.off_list_step_down.slice(1)) + '.</p></div>';
+      '<div class="sb"><i class="a" style="width:' + w(A.ranked) + '"></i><i class="b" style="width:' + w(A.live_comps) + '"></i><i class="c" style="width:' + w(A.aside) + '"></i></div>' +
+      '<div class="lg">' + lg('var(--hi)', A.ranked, 'ranked') + lg('#6fb89a', A.live_comps, 'live priced comps') + lg('#9aa59e', A.aside, 'set aside') + '<span>= <b>' + (A.ranked + A.live_comps + A.aside) + '</b></span></div>' +
+      '<p><b>Largest set aside:</b> ' + big + '. <b>' + A.off_list_rows + '</b> ranked rows ≥ $' + (M.floor_usd / 1e6) + 'M are OFF-LIST (not on the watchlist); no kept odds term supports an adjustment.</p>';
+  }
+  function renderFirst() {
+    var f = firstFive(), d = (E.drop_share * 100) + '% drop · ' + E.horizon_weeks + ' wk · $' + E.plan_cap;
+    $('#first').innerHTML = '<h2 class="t">Farm first · top 5 Farm-now rows by net per hour · ' + d + '</h2><table><thead><tr><th>#</th><th>Protocol</th><th>First action</th><th class="n">Capital</th><th class="n">Take</th><th class="n">Cost</th><th class="n">Net / h</th></tr></thead><tbody>' +
+      f.map(function (x, k) { var r = x.r, e = x.e; return '<tr tabindex="0" data-slug="' + esc(r.slug) + '"><td class="n">' + (k + 1) + '</td><td class="nm">' + esc(r.name) + '<small>board #' + r.rank + ' · ' + usd(r.tvl_usd) + ' TVL</small></td><td class="ac" title="' + esc(r.first_action) + '">' + esc(r.first_action.replace(/^(.{30,}?),.*$/, '$1')) + '</td><td class="n">$' + e.capital + '</td><td class="n">' + usd(e.take) + '</td><td class="n">' + usd(e.cost) + '</td><td class="n up">' + usd(e.nph) + '</td></tr>'; }).join('') +
+      '</tbody></table><p>High net / h on small protocols reflects the points model’s ' + E.min_wallets + '-wallet minimum. Click a row for its plan and what flips it.</p>';
   }
   function renderInteg() {
     var ch = integrity(), ok = ch.filter(function (c) { return c[0]; }).length;
     $('#integ').innerHTML = '<h2 class="t">Integrity · recomputed here · ' + ok + '/' + ch.length + '</h2>' + ch.map(function (c) { return '<span' + (c[0] ? '' : ' class="bad"') + '>' + esc(c[1]) + '</span>'; }).join('');
   }
-  var SHORT = { global: 'Flat multiple (baseline)', size: 'Size curve (log TVL)', category: 'Category blend', growth: '7-day growth', age: 'No-token age', chains: 'Chain count', placebo: 'Placebo: name length', base: 'Base rate (baseline)', tvl: 'Log TVL', family: 'Off-list proxy: family', };
+  var SHORT = { global: 'Flat multiple (baseline)', size: 'Size curve (log TVL)', category: 'Category blend', growth: '7-day growth', age: 'No-token age', chains: 'Chain count', placebo: 'Placebo: name length', base: 'Base rate (baseline)', tvl: 'Log TVL', family: 'Off-list proxy: family', cand_pool: 'v4 A · partial pooling', cand_knn: 'v4 B · kNN blend', cand_ridge: 'v4 C · ridge on mcap', recency: 'v4 · recency weights', era: 'v4 · era base rate', nogrowth: 'v4 · drop growth' };
   function stc(s) { return s === 'kept' || s === 'baseline' ? 'k' : s === 'rejected' ? 'r' : ''; }
   function renderEvp() {
     var th = function (a) { return '<tr>' + a.map(function (x, i) { return '<th' + (i && i < a.length - 1 ? ' class="n"' : '') + '>' + x + '</th>'; }).join('') + '</tr>'; };
@@ -86,31 +103,34 @@
     var cr = BC.map(function (c) { return '<tr><td>' + c.band + '</td><td>' + c.basis + '</td><td class="n">' + p0(c.stated) + '</td><td class="n">' + p0(c.measured) + '</td><td class="n">' + c.n + '</td></tr>'; }).join('');
     var l8 = cov('P10-P90', 'leave-one-out'), w8 = cov('P10-P90', 'walk-forward'), narrow = w8.measured < w8.stated - 0.05 || l8.measured < l8.stated - 0.05;
     $('#evp').innerHTML =
-      '<div class="card"><h2 class="t">Value model · ' + VM.n_comps + ' clean priced comps</h2><table><thead>' + th(['Term', '2-fold RMSE', 'LOO miss', 'Walk-fwd', 'Status']) + '</thead><tbody>' + vr + '</tbody></table><p>log10(mcap/TVL), Huber fit. A term is kept only if both 2-fold RMSEs fall. Final: LOO ×' + VM.final_cv.loo_miss.toFixed(2) + ', walk-forward ×' + VM.final_cv.wf_miss.toFixed(2) + ' vs flat ×' + VBASE.wf_miss.toFixed(2) + '.</p></div>' +
-      '<div class="card"><h2 class="t">Token odds · ' + OM.n + ' peers (' + OM.n_token + ' token, ' + OM.n_pre + ' none)</h2><table><thead>' + th(['Term', '2-fold Brier', 'AUC', 'Walk-fwd B · AUC', 'Status']) + '</thead><tbody>' + or + '</tbody></table><p>Peers: record a token or could rank, all with a listed_at. Walk-forward: oldest 70% (' + OM.wf_train + ') fit, newest ' + OM.wf_test + ' tested. Family term excluded: ' + esc(A.family_excluded_reason) + '.</p></div>' +
-      '<div class="card"><h2 class="t">Range honesty · stated vs measured</h2><table><thead>' + th(['Band', 'Held out', 'Stated', 'Measured', 'n']) + '</thead><tbody>' + cr + '</tbody></table><p>Bands cover ' + (narrow ? 'less than' : 'about') + ' what they state: ' + p0(l8.measured) + ' leave-one-out and ' + p0(w8.measured) + ' walk-forward for P10–P90 (stated ' + p0(l8.stated) + '). They are only as wide as measured; read them ' + (narrow ? 'as too narrow' : 'as fair') + '. They cover multiple scatter, not odds error.</p></div>';
+      '<div class="card"><h2 class="t">Value model · ' + VM.n_comps + ' priced comps</h2><table><thead>' + th(['Term', '2-fold RMSE', 'LOO miss', 'Walk-fwd', 'Status']) + '</thead><tbody>' + vr + '</tbody></table><p>Kept only if both 2-fold RMSEs fall. Candidates A–C must beat size + age on both: ' + VCK + ' of ' + VCT.length + ' did, so size + age stays.</p></div>' +
+      '<div class="card"><h2 class="t">Token odds · ' + OM.n + ' peers (' + OM.n_token + ' token, ' + OM.n_pre + ' none)</h2><table><thead>' + th(['Term', '2-fold Brier', 'AUC', 'Walk-fwd B · AUC', 'Status']) + '</thead><tbody>' + or + '</tbody></table><p>Walk-forward: oldest ' + OM.wf_train + ' fit, newest ' + OM.wf_test + ' tested. Candidates need a lower walk-forward Brier and no worse 2-fold Brier: ' + OCK + ' of ' + OCT.length + ' did. Family: label leak.</p></div>' +
+      '<div class="card"><h2 class="t">Range honesty · stated vs measured</h2><table><thead>' + th(['Band', 'Held out', 'Stated', 'Measured', 'n']) + '</thead><tbody>' + cr + '</tbody></table><p>Bands cover ' + (narrow ? 'less than' : 'about') + ' what they state (P10–P90: ' + p0(l8.measured) + ' leave-one-out, ' + p0(w8.measured) + ' walk-forward, stated ' + p0(l8.stated) + '): read them ' + (narrow ? 'as too narrow' : 'as fair') + '. They cover multiple scatter, not odds error.</p></div>';
   }
   function integrity() {
-    var n = ROWS.length, rec = 0, rk = 0, mono = 0, sum = 0, ver = 0, wl = {}, i, r;
+    var n = ROWS.length, rec = 0, rk = 0, mono = 0, sum = 0, ver = 0, wl = {}, i, r, ev, fl, q, ff = firstFive(), fm = 0;
     for (i = 0; i < n; i++) {
       r = ROWS[i];
       if (Math.max(1, Math.round(r.tvl_usd * r.model.multiple * r.odds)) === r.implied_value_usd) rec++;
       if (r.rank === i + 1) rk++;
       if (i === 0 || r.implied_value_usd <= ROWS[i - 1].implied_value_usd) mono++;
       sum += r.implied_value_usd; wl[r.slug] = 1;
-      if (eco(r, E.drop_share, E.horizon_weeks, E.plan_cap).verdict === r.econ.verdict) ver++;
+      ev = eco(r, E.drop_share, E.horizon_weeks, E.plan_cap); fl = flips(ev, E.drop_share, E.horizon_weeks); q = r.econ.flip;
+      if (ev.verdict === r.econ.verdict && fl.d25 === q.drop_net25_pct && fl.d0 === q.drop_net0_pct && fl.dF === q.drop_farm_pct && fl.cap === q.cap_nph25_usd) ver++;
     }
+    ff.forEach(function (x, k) { if (x.r.slug === M.farm_first[k]) fm++; });
     var wc = M.watchlist.filter(function (s) { return wl[s]; }).length, seen = {}; LED.forEach(function (l) { seen[l.slug] = 1; });
     var pv = VM.terms.filter(function (t) { return t.id === 'placebo'; })[0], po = OM.terms.filter(function (t) { return t.id === 'placebo'; })[0];
     return [
       [rec === n, 'rows recomputed ' + rec + '/' + n],
-      [rk === n, 'ranks in order ' + rk + '/' + n],
-      [mono === n, 'values never rise ' + mono + '/' + n],
-      [sum === M.total_implied_usd, 'total ' + usd(sum) + ' = board.json ' + usd(M.total_implied_usd)],
+      [rk === n, 'ranks ' + rk + '/' + n],
+      [mono === n, 'never rise ' + mono + '/' + n],
+      [sum === M.total_implied_usd, 'total = board.json ' + usd(M.total_implied_usd)],
       [wc === M.watchlist.length, 'watchlist ' + wc + '/' + M.watchlist.length],
       [Object.keys(seen).length === C.protocols, 'ledger ' + Object.keys(seen).length + '/' + C.protocols],
-      [ver === n, 'verdicts at defaults ' + ver + '/' + n],
-      [pv.status === 'rejected' && po.status === 'rejected', 'placebos: value ' + pv.status + ', odds ' + po.status]
+      [ver === n, 'verdicts + flip points ' + ver + '/' + n],
+      [fm === 5 && ff.length === 5, 'Farm-first shortlist ' + fm + '/5 = main.ts'],
+      [pv.status === 'rejected' && po.status === 'rejected', 'placebos ' + pv.status + ' (value, odds)']
     ];
   }
 
@@ -257,6 +277,11 @@
       kv('Floor · strict pro-rata', usd(e.floor), 'capital / TVL share: ' + full(r.implied_value_usd) + ' × ' + S.drop + '% × $' + e.capital + ' / TVL; net ' + usd(e.floorNet)) +
       kv('Break-even drop', (e.be * 100).toFixed(2) + '%', 'drop share where the points-model net = 0') + '</dl>' +
       '<div class="eq" style="margin-top:6px">Farm now needs net ≥ $' + E.farm_net + ' and ≥ $' + E.farm_nph + ' / h; Marginal needs net ≥ $' + E.marginal_net + '; else Skip.</div>' +
+      (function () { var f = flips(e, S.drop / 100, S.wk), d = function (v) { return v == null ? 'never' : v.toFixed(2) + '%'; }; return '<h3>What flips this verdict</h3><dl class="kv">' +
+        kv('Net = $' + E.farm_net, d(f.d25) + ' drop', 'drop share where net reaches the $' + E.farm_net + ' Farm-now bar (now ' + S.drop + '%)') +
+        kv('Net = $0', d(f.d0) + ' drop', 'break-even drop share') +
+        kv('Farm now at', d(f.dF) + ' drop', 'both bars: net ≥ $' + E.farm_net + ' and ≥ $' + E.farm_nph + ' / h = net ≥ ' + usd(E.farm_nph * e.hours)) +
+        kv('Net / h = $' + E.farm_nph, f.cap == null ? 'not at any capital' : '$' + f.cap.toLocaleString('en-US') + ' capital', f.cap == null ? 'net / h is below the bar even with no capital at risk' : 'capital where net / h crosses the bar (more capital only adds carry; tiers stop at $' + E.tiers[E.tiers.length - 1] + ')') + '</dl>'; })() +
       '<h3>Farm plan · ' + r.farm_steps.length + ' steps, each with cost and time</h3><ol class="steps">' + steps + '</ol>' +
       '<h3>Value model inputs</h3><dl class="kv">' +
       kv('TVL', full(r.tvl_usd), 'snapshot') +
@@ -287,7 +312,7 @@
       '<section><h2>Value model · log10(mcap / TVL) on ' + VM.n_comps + ' priced comps</h2><table class="mt"><thead>' + th(['Term added in order', '2-fold A', '2-fold B', 'LOO miss', 'Walk-fwd RMSE · miss', 'Status']) + '</thead><tbody>' + vrows + '</tbody></table><p style="margin-top:8px;color:var(--dim)">RMSE in log10; a term is kept only if both 2-fold RMSEs fall. Comps: ' + esc(VM.comps_rule) + '. Final fit: ' + esc(Object.keys(VM.coef).map(function (k) { return k + ' ' + VM.coef[k]; }).join(', ')) + '; Huber scale ' + VM.resid_scale + '. Category blend weight n/(n+' + VM.shrink_k + ').</p></section>' +
       '<section><h2>Token odds · P(records a token) on ' + OM.n + ' peers</h2><table class="mt"><thead>' + th(['Term added in order', 'Brier A', 'Brier B', 'AUC (2-fold)', 'Walk-fwd Brier · AUC', 'Status']) + '</thead><tbody>' + orows + '</tbody></table><p style="margin-top:8px;color:var(--dim)">Walk-forward: fit on the oldest listings (' + OM.wf_train + ' protocols), test on the newest ' + OM.wf_test + '. Training rule: ' + esc(OM.train_rule) + '. Name-family term (tested, status excluded): ' + esc(OM.family_rule) + '; ' + esc(A.family_excluded_reason) + '. ' + OM.age_imputed_rows + ' board rows have no listed_at and use the peer median age (' + OM.age_impute_days + ' d). Base rate ' + p0(OM.base_rate) + '. The odds measure how much a protocol resembles ones that record a token, not a launch forecast.</p></section>' +
       '<section><h2>Range honesty</h2><table class="mt"><thead>' + th(['Band · held out', 'Stated', 'Measured', 'n']) + '</thead><tbody>' + crows + '</tbody></table><p style="margin-top:8px">' + read + '</p></section>' +
-      '<section><h2>Verdict economics</h2><p>' + esc(ec.rule) + '. Defaults: drop share ' + (ec.drop_share * 100) + '%, ' + ec.horizon_weeks + ' weeks, carry ' + (ec.carry_weekly * 100).toFixed(2) + '% a week, ' + ec.setup_tx + ' setup + ' + ec.weekly_tx + ' weekly transactions, tiers $' + ec.tiers.join(' / $') + ', cap $' + ec.plan_cap + '. Farm now: net ≥ $' + ec.farm_net + ' and ≥ $' + ec.farm_nph + ' / h. At defaults: ' + d['Farm now'] + ' Farm now, ' + d.Marginal + ' Marginal, ' + d.Skip + ' Skip. Each detail view also shows the strict pro-rata floor (capital / TVL share), the conservative bound under the points model. The drop-share slider shows where each row flips.</p>' +
+      '<section><h2>Verdict economics</h2><p>' + esc(ec.rule) + '. Defaults: drop share ' + (ec.drop_share * 100) + '%, ' + ec.horizon_weeks + ' weeks, carry ' + (ec.carry_weekly * 100).toFixed(2) + '% a week, ' + ec.setup_tx + ' setup + ' + ec.weekly_tx + ' weekly transactions, tiers $' + ec.tiers.join(' / $') + ', cap $' + ec.plan_cap + '. Farm now: net ≥ $' + ec.farm_net + ' and ≥ $' + ec.farm_nph + ' / h. At defaults: ' + d['Farm now'] + ' Farm now, ' + d.Marginal + ' Marginal, ' + d.Skip + ' Skip. Each detail view also shows the strict pro-rata floor (capital / TVL share), the conservative bound under the points model. Each detail view lists what flips the verdict: the drop share at net $25, $0 and Farm now, and the capital where net / h crosses $25.</p>' +
       '<h2 style="margin-top:14px">Largest category offsets (kept: ' + (VM.kept.indexOf('category') >= 0 ? 'yes' : 'no, shown for reference') + ')</h2><table class="mt"><tbody>' + cm.map(function (c) { return '<tr><td>' + esc(c.category) + '</td><td class="n">n ' + c.n + '</td><td class="n">' + c.median_resid + '</td></tr>'; }).join('') + '</tbody></table></section>' +
       '<section class="full"><h2>Caveat</h2><div class="caveat"><p><b>Curators and allocators can double-count.</b> Their TVL largely counts deposits into other protocols’ vaults, so their implied values are upper bounds. Rows are marked <b>dbl?</b>.</p><p>Implied value is a claim from public snapshot numbers, not a prediction that a token will launch. Growth and category terms were tested and are reported above whether or not they survived.</p></div></section></div>';
   }
@@ -295,7 +320,7 @@
   // ---------- routing ----------
   function route() {
     parseHash();
-    renderHead(); renderKpis(); renderAcct(); renderInteg(); renderEvp(); renderBar();
+    renderHead(); renderKpis(); renderFirst(); renderAcct(); renderInteg(); renderEvp(); renderBar();
     $('#evidence').style.display = S.sel || S.ev === '0' ? 'none' : '';
     if (S.view === 'model') { app.innerHTML = renderModel(); return; }
     var r = S.sel ? ROWS.filter(function (x) { return x.slug === S.sel; })[0] : null;

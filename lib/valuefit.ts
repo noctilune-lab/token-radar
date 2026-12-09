@@ -285,7 +285,7 @@ export function bandCoverage(comps: Feat[], terms: VTerm[], B: number, seed: num
 // Token odds: ridge logistic regression for "records a token" on the peer training set
 // ---------------------------------------------------------------------------------------------
 
-export type OTerm = 'age' | 'tvl' | 'growth' | 'category' | 'chains' | 'family' | 'placebo';
+export type OTerm = 'age' | 'tvl' | 'growth' | 'category' | 'chains' | 'family' | 'placebo' | 'era';
 export const ODDS_TERM_ORDER: OTerm[] = ['age', 'tvl', 'growth', 'category', 'chains', 'family', 'placebo'];
 export const ODDS_TERM_LABEL: Record<OTerm, string> = {
   age: 'No-token age (log days since listed)',
@@ -295,12 +295,14 @@ export const ODDS_TERM_LABEL: Record<OTerm, string> = {
   chains: 'Chain count (log)',
   family: 'Off-list proxy: name family has a token',
   placebo: 'Placebo: name length',
+  era: 'Era base rate (listing-year token rate)',
 };
 /** Terms that are tested and reported but never enter the final model, with the reason printed on the page. */
 export const ODDS_EXCLUDED: Partial<Record<OTerm, string>> = {
   family: 'reads other listings\' token records for the same name family: it correlates with the label itself on the peer set (leaks it), and on pre-token board rows it points the wrong way; excluded on principle',
 };
 export const ODDS_RIDGE = 1;
+export const RECENCY_HALF_LIFE_DAYS = 180;
 export const ODDS_TE_M = 5;
 export const FAMILY_MIN_CHARS = 4;
 
@@ -358,7 +360,13 @@ export function oddsDesign(train: OFeat[], test: OFeat[], terms: OTerm[]): ODesi
   const ageImpute = median(train.filter((f) => !Number.isNaN(f.age)).map((f) => f.age));
   const te = new Map<string, { n: number; pos: number }>();
   const fam = new Map<string, number>(); // family key -> tokens recorded among training protocols of that family
+  const era = new Map<string, { n: number; pos: number }>(); // listing year -> training protocols and token records
   for (const f of train) {
+    if (f.listed_at !== null) {
+      const e = era.get(f.listed_at.slice(0, 4)) ?? era.set(f.listed_at.slice(0, 4), { n: 0, pos: 0 }).get(f.listed_at.slice(0, 4))!;
+      e.n++;
+      e.pos += f.y;
+    }
     const c = te.get(f.cat) ?? te.set(f.cat, { n: 0, pos: 0 }).get(f.cat)!;
     c.n++;
     c.pos += f.y;
@@ -368,6 +376,12 @@ export function oddsDesign(train: OFeat[], test: OFeat[], terms: OTerm[]): ODesi
     const c = te.get(cat) ?? { n: 0, pos: 0 };
     const n = c.n - (self === null ? 0 : 1);
     const pos = c.pos - (self === null ? 0 : self);
+    return logitOf((pos + ODDS_TE_M * p0) / (n + ODDS_TE_M));
+  };
+  const encEra = (f: OFeat, self: number | null): number => {
+    const e = f.listed_at === null ? { n: 0, pos: 0 } : era.get(f.listed_at.slice(0, 4)) ?? { n: 0, pos: 0 };
+    const n = e.n - (self === null || f.listed_at === null ? 0 : 1);
+    const pos = e.pos - (self === null || f.listed_at === null ? 0 : self);
     return logitOf((pos + ODDS_TE_M * p0) / (n + ODDS_TE_M));
   };
   const famFlag = (f: OFeat, self: number | null): number => (f.fam !== null && (fam.get(f.fam) ?? 0) - (self ?? 0) > 0 ? 1 : 0);
@@ -382,6 +396,7 @@ export function oddsDesign(train: OFeat[], test: OFeat[], terms: OTerm[]): ODesi
   if (terms.includes('chains')) num('ln_chains', (f) => f.chains);
   if (terms.includes('placebo')) num('name_length', (f) => f.placebo);
   if (terms.includes('category')) cols.push({ name: 'category_rate_logit', tr: train.map((f) => enc(f.cat, f.y)), te: test.map((f) => enc(f.cat, null)), std: true });
+  if (terms.includes('era')) cols.push({ name: 'era_rate_logit', tr: train.map((f) => encEra(f, f.y)), te: test.map((f) => encEra(f, null)), std: true });
   if (terms.includes('family')) cols.push({ name: 'family_has_token', tr: train.map((f) => famFlag(f, f.y)), te: test.map((f) => famFlag(f, null)), std: false });
   const means: number[] = [];
   const sds: number[] = [];
@@ -409,11 +424,20 @@ export function oddsDesign(train: OFeat[], test: OFeat[], terms: OTerm[]): ODesi
   };
 }
 
-function oddsHoldout(all: OFeat[], terms: OTerm[], trainIdx: number[], testIdx: number[]): { p: number[]; y: number[] } {
+/** Recency weights: 0.5 ^ (days before the newest training listing / half-life), rescaled to mean 1 so the ridge penalty keeps its meaning. */
+export function recencyWeights(train: OFeat[]): number[] {
+  const ts = train.map((f) => (f.listed_at === null ? NaN : Date.parse(`${f.listed_at}T00:00:00Z`)));
+  const ref = Math.max(...ts.filter((t) => !Number.isNaN(t)));
+  const raw = ts.map((t) => (Number.isNaN(t) ? 1 : 0.5 ** ((ref - t) / DAY_MS / RECENCY_HALF_LIFE_DAYS)));
+  const m = raw.reduce((a, v) => a + v, 0) / raw.length;
+  return raw.map((v) => v / m);
+}
+
+function oddsHoldout(all: OFeat[], terms: OTerm[], trainIdx: number[], testIdx: number[], recency = false): { p: number[]; y: number[] } {
   const tr = trainIdx.map((i) => all[i]!);
   const te = testIdx.map((i) => all[i]!);
   const d = oddsDesign(tr, te, terms);
-  const beta = logit(d.Xtr, tr.map((f) => f.y), ODDS_RIDGE);
+  const beta = logit(d.Xtr, tr.map((f) => f.y), ODDS_RIDGE, 40, recency ? recencyWeights(tr) : undefined);
   return { p: d.Xte.map((x) => sigmoid(x.reduce((a, v, k) => a + v * beta[k]!, 0))), y: te.map((f) => f.y) };
 }
 
@@ -427,11 +451,11 @@ export interface OddsCv {
   wf_auc: number;
 }
 
-export function oddsCv(all: OFeat[], terms: OTerm[], folds: number[], wfSplit: { train: number[]; test: number[] }): OddsCv {
+export function oddsCv(all: OFeat[], terms: OTerm[], folds: number[], wfSplit: { train: number[]; test: number[] }, recency = false): OddsCv {
   const idx = all.map((_, i) => i);
-  const a = oddsHoldout(all, terms, idx.filter((i) => folds[i] === 1), idx.filter((i) => folds[i] === 0));
-  const b = oddsHoldout(all, terms, idx.filter((i) => folds[i] === 0), idx.filter((i) => folds[i] === 1));
-  const w = oddsHoldout(all, terms, wfSplit.train, wfSplit.test);
+  const a = oddsHoldout(all, terms, idx.filter((i) => folds[i] === 1), idx.filter((i) => folds[i] === 0), recency);
+  const b = oddsHoldout(all, terms, idx.filter((i) => folds[i] === 0), idx.filter((i) => folds[i] === 1), recency);
+  const w = oddsHoldout(all, terms, wfSplit.train, wfSplit.test, recency);
   return { b1: brier(a.p, a.y), b2: brier(b.p, b.y), auc1: auc(a.p, a.y), auc2: auc(b.p, b.y), auc_oof: auc([...a.p, ...b.p], [...a.y, ...b.y]), wf_brier: brier(w.p, w.y), wf_auc: auc(w.p, w.y) };
 }
 
@@ -450,9 +474,9 @@ export interface OddsFit {
   prob_extra: number[]; // probability for the extra rows (board rows outside the training set), full-sample encodings
 }
 
-export function fitOdds(train: OFeat[], terms: OTerm[], extra: OFeat[] = []): OddsFit {
+export function fitOdds(train: OFeat[], terms: OTerm[], extra: OFeat[] = [], recency = false): OddsFit {
   const d = oddsDesign(train, extra, terms);
-  const beta = logit(d.Xtr, train.map((f) => f.y), ODDS_RIDGE);
+  const beta = logit(d.Xtr, train.map((f) => f.y), ODDS_RIDGE, 40, recency ? recencyWeights(train) : undefined);
   const pr = (X: number[][]): number[] => X.map((x) => sigmoid(x.reduce((a, v, k) => a + v * beta[k]!, 0)));
   return { terms, beta, design: d, prob: pr(d.Xtr), prob_extra: pr(d.Xte) };
 }
@@ -460,6 +484,7 @@ export function fitOdds(train: OFeat[], terms: OTerm[], extra: OFeat[] = []): Od
 export interface OddsValidation {
   rows: OddsTermRow[];
   kept: OTerm[];
+  recency: boolean;
   placebo_rejected: boolean;
   n: number;
   base_rate: number;
@@ -493,10 +518,27 @@ export function validateOdds(all: OFeat[]): OddsValidation {
       cur = cv;
     }
   }
+  // v4 candidates, tested in this fixed order against the current final model. Gate: walk-forward Brier must fall AND neither 2-fold Brier may rise.
+  let recency = false;
+  const gate = (cv: OddsCv): boolean => cv.wf_brier < cur.wf_brier && cv.b1 <= cur.b1 && cv.b2 <= cur.b2;
+  const rcv = oddsCv(all, kept, folds, split, true);
+  const rok = gate(rcv);
+  rows.push({ id: 'recency', label: `Recency weighting (half-life ${RECENCY_HALF_LIFE_DAYS} d on listed_at)`, status: rok ? 'kept' : 'not kept', cv: rcv });
+  if (rok) { recency = true; cur = rcv; }
+  const ecv = oddsCv(all, [...kept, 'era'], folds, split, recency);
+  const eok = gate(ecv);
+  rows.push({ id: 'era', label: ODDS_TERM_LABEL.era, status: eok ? 'kept' : 'not kept', cv: ecv });
+  if (eok) { kept = [...kept, 'era']; cur = ecv; }
+  const noGrowth = kept.filter((t) => t !== 'growth');
+  const gcv = oddsCv(all, noGrowth, folds, split, recency);
+  const gok = gate(gcv);
+  rows.push({ id: 'nogrowth', label: 'Fewer terms: drop 7-day growth', status: gok ? 'kept' : 'not kept', cv: gcv });
+  if (gok) { kept = noGrowth; cur = gcv; }
   const trainRate = split.train.reduce((a, i) => a + all[i]!.y, 0) / split.train.length;
   return {
     rows,
     kept,
+    recency,
     placebo_rejected: !kept.includes('placebo'),
     n: all.length,
     base_rate: all.reduce((a, f) => a + f.y, 0) / all.length,
